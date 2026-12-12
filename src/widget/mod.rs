@@ -135,7 +135,7 @@ pub use cards::cards;
 
 pub mod context_drawer;
 #[doc(inline)]
-pub use context_drawer::{ContextDrawer, context_drawer};
+pub use context_drawer::{ContextDrawer, context_drawer, context_drawer_disabled};
 
 pub mod layer_container;
 #[doc(inline)]
@@ -253,6 +253,9 @@ pub mod nav_bar_toggle;
 #[doc(inline)]
 pub use nav_bar_toggle::{NavBarToggle, nav_bar_toggle};
 
+pub(crate) mod slide;
+pub(crate) use slide::Slide;
+
 pub mod popover;
 #[doc(inline)]
 pub use popover::{Popover, popover};
@@ -360,4 +363,4 @@ pub use iced::widget::markdown;
 pub mod about;
 #[cfg(feature = "about")]
 #[doc(inline)]
-pub use about::about;
+pub use about::{About, about};

@@ -3,13 +3,11 @@
 
 //! Application API example
 
-use cosmic::app::context_drawer::{self, ContextDrawer};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::executor;
 use cosmic::iced::{alignment, Length, Size};
 use cosmic::prelude::*;
-use cosmic::widget::about::About;
-use cosmic::widget::{self, nav_bar};
+use cosmic::widget::{self, about, context_drawer, nav_bar, About, ContextDrawer};
 
 /// Runs application with these settings
 #[rustfmt::skip]
@@ -34,7 +32,6 @@ pub struct App {
     core: Core,
     nav_model: nav_bar::Model,
     about: About,
-    show_about: bool,
 }
 
 /// Implement [`cosmic::Application`] to integrate with COSMIC.
@@ -81,7 +78,6 @@ impl cosmic::Application for App {
             core,
             nav_model,
             about,
-            show_about: false,
         };
 
         app.set_header_title("COSMIC About Example".into());
@@ -104,22 +100,16 @@ impl cosmic::Application for App {
         Task::none()
     }
 
-    fn context_drawer(&self) -> Option<ContextDrawer<'_, Self::Message>> {
-        self.show_about.then(|| {
-            context_drawer::about(
-                &self.about,
-                |url| Message::Open(url.to_owned()),
-                Message::ToggleAbout,
-            )
-        })
+    fn context_drawer(&self) -> ContextDrawer<'_, Self::Message> {
+        let about = about(&self.about, |url| Message::Open(url.to_owned()));
+        context_drawer(about, Message::ToggleAbout)
     }
 
     /// Handle application events here.
     fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
             Message::ToggleAbout => {
-                self.set_show_context(!self.core.window.show_context);
-                self.show_about = !self.show_about;
+                self.toggle_show_context();
             }
             Message::Open(url) => match open::that_detached(url) {
                 Ok(_) => (),

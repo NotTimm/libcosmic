@@ -21,6 +21,7 @@ use enumflags2::BitFlags;
 use iced::Application as IcedApplication;
 #[cfg(wayland_platform)]
 use iced::event::wayland;
+use iced::time::Instant;
 use iced::{Task, theme, window};
 use iced_futures::event::listen_with;
 #[cfg(feature = "winit")]
@@ -123,7 +124,8 @@ where
         }
         let id = core.main_window_id().unwrap_or(window::Id::RESERVED);
 
-        let (model, command) = T::init(core, flags);
+        let (mut model, command) = T::init(core, flags);
+        model.core_mut().reset_animations();
         let existing_theme = THEME.lock().unwrap();
         let blur = existing_theme.transparent;
         drop(existing_theme);
@@ -606,7 +608,10 @@ where
                         ) => {
                             return Some(Action::SuggestedBounds(b));
                         }
-                        #[cfg(wayland_platform)]
+                        #[cfg(feature = "applet")]
+                        wayland::Event::PanelApplet(event) => {
+                            return Some(Action::AppletSettings(event));
+                        }
                         wayland::Event::Window(iced::event::wayland::WindowEvent::WindowState(
                             s,
                         )) => {
@@ -704,6 +709,15 @@ where
                     .map(Action::KeyboardNav)
                     .map(crate::Action::Cosmic),
             );
+        }
+
+        // Rebuild the view on each frame while a panel is sliding, so all
+        // animated layout values are sampled from the same point in time.
+        if self.app.core().animations_active() {
+            #[cfg(wayland_platform)]
+            subscriptions.push(window::wayland_frames().map(|_| crate::Action::None));
+            #[cfg(not(wayland_platform))]
+            subscriptions.push(window::frames().map(|_| crate::Action::None));
         }
 
         #[cfg(feature = "single-instance")]
@@ -910,10 +924,6 @@ impl<T: Application> Cosmic<T> {
 
             Action::ToggleNavBar => {
                 self.app.core_mut().nav_bar_toggle();
-            }
-
-            Action::ToggleNavBarCondensed => {
-                self.app.core_mut().nav_bar_toggle_condensed();
             }
 
             Action::AppThemeChange(mut theme) => {
@@ -1417,6 +1427,28 @@ impl<T: Application> Cosmic<T> {
                 tracing::info!("Suggested bounds: {b:?}");
                 let core = self.app.core_mut();
                 core.applet.suggested_bounds = b;
+            }
+            #[cfg(all(feature = "applet", wayland_platform))]
+            Action::AppletSettings(settings) => {
+                let prev_background = self.app.core().applet.background.clone();
+
+                if self
+                    .app
+                    .core_mut()
+                    .applet
+                    .apply_panel_applet_settings(&settings)
+                {
+                    if self.app.core().applet.background != prev_background
+                        && let Some(theme) = self.app.core().applet.theme()
+                    {
+                        THEME.lock().unwrap().set_theme(theme.theme_type.clone());
+                    }
+
+                    return self.app.on_applet_settings().chain(crate::task::message(
+                        // force a redraw changes
+                        crate::Action::Surface(crate::surface::Action::Ignore),
+                    ));
+                }
             }
             Action::Opened(id) => {
                 #[cfg(wayland_platform)]

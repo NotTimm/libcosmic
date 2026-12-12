@@ -11,7 +11,7 @@ use crate::{
     futures::futures::channel::mpsc,
     handlers::{
         ext_background_effect, overlap::OverlapNotifyV1,
-        text_input::TextInputManager,
+        panel_applet::PanelAppletV1, text_input::TextInputManager,
     },
     platform_specific::wayland::{
         handlers::{
@@ -79,6 +79,22 @@ pub enum Error {
     NoWaylandDisplay,
 }
 
+struct ExitNotifier {
+    sender: mpsc::UnboundedSender<Control>,
+    proxy: winit::event_loop::EventLoopProxy,
+}
+
+impl Drop for ExitNotifier {
+    fn drop(&mut self) {
+        _ = self.sender.unbounded_send(Control::Crash(
+            crate::Error::EventLoop(winit::error::EventLoopError::ExitFailure(
+                1,
+            )),
+        ));
+        self.proxy.wake_up();
+    }
+}
+
 impl SctkEventLoop {
     pub(crate) fn new(
         winit_event_sender: mpsc::UnboundedSender<Control>,
@@ -107,6 +123,7 @@ impl SctkEventLoop {
         let (action_tx, action_rx) = calloop::channel::channel();
         let res: std::thread::JoinHandle<Result<(), Error>> =
             std::thread::spawn(move || {
+                let mut _exit_notifier = None;
                 let _display = connection.display();
                 let (globals, event_queue) =
                     registry_queue_init(&connection).map_err(Error::Global)?;
@@ -119,6 +136,7 @@ impl SctkEventLoop {
 
                 _ = loop_handle
                 .insert_source(action_rx, |event, _, state| {
+                    state.about_to_wait_needed = true;
                     match event {
                         calloop::channel::Event::Msg(e) => match e {
                             crate::platform_specific::Action::Action(a) => {
@@ -318,7 +336,11 @@ impl SctkEventLoop {
 
                 let wayland_dispatcher = calloop::Dispatcher::new(
                     wayland_source,
-                    |_, queue, winit_state| queue.dispatch_pending(winit_state),
+                    |_, queue, winit_state: &mut SctkState| {
+                        let n = queue.dispatch_pending(winit_state)?;
+                        winit_state.about_to_wait_needed |= n > 0;
+                        Ok(n)
+                    },
                 );
 
                 let _wayland_source_dispatcher = event_loop
@@ -372,6 +394,7 @@ impl SctkEventLoop {
                         session_lock: None,
                         overlap_notify: OverlapNotifyV1::bind(&globals, &qh)
                             .ok(),
+                        panel_applet: PanelAppletV1::bind(&globals, &qh).ok(),
                         toplevel_info: ToplevelInfoState::try_new(
                             &registry_state,
                             &qh,
@@ -414,6 +437,7 @@ impl SctkEventLoop {
                         touch_points: HashMap::new(),
                         kbd_leave_to_own_popup: HashSet::new(),
                         sctk_events: Vec::new(),
+                        about_to_wait_needed: true,
                         frame_status: HashMap::new(),
                         cursor_requests: HashMap::new(),
                         fractional_scaling_manager,
@@ -497,18 +521,24 @@ impl SctkEventLoop {
 
                 log::info!("SCTK setup complete.");
                 loop {
-                    match state
-                        .state
-                        .events_sender
-                        .unbounded_send(Control::AboutToWait)
-                    {
-                        Ok(_) => {}
-                        Err(err) => {
-                            log::error!(
-                                "SCTK failed to send Control::AboutToWait. {err:?}"
-                            );
-                            if state.state.events_sender.is_closed() {
-                                return Ok(());
+                    if state.state.events_sender.is_closed() {
+                        return Ok(());
+                    }
+                    // Idle wakeups skip AboutToWait so it can't pile up.
+                    if std::mem::take(&mut state.state.about_to_wait_needed) {
+                        match state
+                            .state
+                            .events_sender
+                            .unbounded_send(Control::AboutToWait)
+                        {
+                            Ok(_) => {}
+                            Err(err) => {
+                                log::error!(
+                                    "SCTK failed to send Control::AboutToWait. {err:?}"
+                                );
+                                if state.state.events_sender.is_closed() {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -517,6 +547,11 @@ impl SctkEventLoop {
                         state.event_loop.dispatch(None, &mut state.state)
                     {
                         log::error!("SCTK dispatch error: {err}");
+                        _exit_notifier = Some(ExitNotifier {
+                            sender: state.state.events_sender.clone(),
+                            proxy: state.state.proxy.clone(),
+                        });
+                        return Err(Error::Calloop(err));
                     }
                     let had_events = !state.state.sctk_events.is_empty();
                     let mut wake_up = had_events;

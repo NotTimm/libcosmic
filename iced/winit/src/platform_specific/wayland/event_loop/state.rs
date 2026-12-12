@@ -5,6 +5,7 @@ use crate::{
         activation::IcedRequestData,
         ext_background_effect,
         overlap::{OverlapNotificationV1, OverlapNotifyV1},
+        panel_applet::PanelAppletV1,
         shell::corner_radius::CornerRadiusWrapper,
         text_input::{Preedit, TextInputManager},
     },
@@ -447,6 +448,9 @@ pub struct SctkState {
     /// A sink for window and device events that is being filled during dispatching
     /// event loop and forwarded downstream afterwards.
     pub(crate) sctk_events: Vec<SctkEvent>,
+    /// Set when an event loop pass did work (Wayland events or actions); gates
+    /// `Control::AboutToWait` so idle wakeups don't grow the unbounded channel.
+    pub(crate) about_to_wait_needed: bool,
     pub(crate) frame_status: HashMap<ObjectId, FrameStatus>,
 
     /// Send events to winit
@@ -477,6 +481,7 @@ pub struct SctkState {
     pub(crate) destroyed: HashSet<core::window::Id>,
     pub(crate) pending_popup: Option<(SctkPopupSettings, usize)>,
     pub(crate) overlap_notify: Option<OverlapNotifyV1>,
+    pub(crate) panel_applet: Option<PanelAppletV1>,
     pub(crate) toplevel_info: Option<ToplevelInfoState>,
     pub(crate) toplevel_manager: Option<ToplevelManagerState>,
     pub(crate) subsurface_state: Option<SubsurfaceState>,
@@ -904,12 +909,9 @@ impl SctkState {
 
         if grab {
             if let Some(s) = self.seats.first() {
-                let ptr_data = s
-                    .ptr
-                    .as_ref()
-                    .and_then(|p| p.pointer().data::<PointerData>())
-                    .and_then(|data| data.latest_button_serial());
-                if let Some(serial) = ptr_data
+                let ptr_serial =
+                    s.last_ptr_press.as_ref().map(|(_, _, serial)| *serial);
+                if let Some(serial) = ptr_serial
                     .or_else(|| {
                         s.touch
                             .as_ref()

@@ -10,6 +10,7 @@ mod action;
 pub use action::Action;
 use cosmic_config::CosmicConfigEntry;
 pub mod context_drawer;
+#[allow(deprecated)]
 pub use context_drawer::{ContextDrawer, context_drawer};
 use iced::application::BootFn;
 pub mod cosmic;
@@ -20,9 +21,10 @@ pub type Task<M> = iced::Task<crate::Action<M>>;
 pub use crate::Core;
 use crate::prelude::*;
 use crate::theme::THEME;
-use crate::widget::{container, id_container, menu, nav_bar, popover, space};
+use crate::widget::{column, container, id_container, menu, nav_bar, popover, row, space};
 use apply::Apply;
-use iced::{Length, Subscription, theme, window};
+use iced::time::Instant;
+use iced::{Length, Padding, Subscription, theme, window};
 pub use settings::Settings;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -71,6 +73,7 @@ pub(crate) fn iced_settings<App: Application>(
         window_settings.platform_specific.application_id = App::APP_ID.to_string();
     }
     core.exit_on_main_window_closed = exit_on_close;
+    core.reset_animations();
 
     if let Some(border_size) = settings.resizable {
         window_settings.resize_border = border_size as u32;
@@ -214,10 +217,13 @@ where
         .map(|v| &v.to_lowercase() == "false" || &v == "0")
         .unwrap_or_default();
     if override_single {
+        unsafe {
+            std::env::remove_var("COSMIC_SINGLE_INSTANCE");
+        }
         return run::<App>(settings, flags);
     }
 
-    let path: String = format!("/{}", App::APP_ID.replace('.', "/"));
+    let path = crate::dbus_activation::object_path(App::APP_ID);
 
     let activated = zbus::block_on(async {
         let Ok(conn) = zbus::Connection::session().await else {
@@ -361,10 +367,11 @@ where
     /// Creates the application, and optionally emits task on initialize.
     fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>);
 
-    /// Displays a context drawer on the side of the application window when `Some`.
-    /// Use the [`ApplicationExt::set_show_context`] function for this to take effect.
-    fn context_drawer(&self) -> Option<ContextDrawer<'_, Self::Message>> {
-        None
+    /// Displays a [`ContextDrawer`] on the side of the application window when defined and active.
+    ///
+    /// Use the [`ApplicationExt::set_show_context`] method to activate the context drawer.
+    fn context_drawer(&self) -> ContextDrawer<'_, Self::Message> {
+        crate::widget::context_drawer_disabled()
     }
 
     /// Displays a dialog in the center of the application window when `Some`.
@@ -393,12 +400,14 @@ where
     }
 
     /// Allows overriding the default nav bar widget.
-    fn nav_bar(&self) -> Option<Element<'_, crate::Action<Self::Message>>> {
-        if !self.core().nav_bar_active() {
-            return None;
-        }
-
-        let nav_model = self.nav_model()?;
+    ///
+    /// The default implementation builds the nav bar even while hidden so it can
+    /// slide in and out when toggled. Overrides should likewise keep returning
+    /// `Some` for the whole close animation.
+    fn nav_bar(&self) -> Element<'_, crate::Action<Self::Message>> {
+        let Some(nav_model) = self.nav_model() else {
+            return space().into();
+        };
 
         let mut nav =
             crate::widget::nav_bar(nav_model, |id| crate::Action::Cosmic(Action::NavBar(id)))
@@ -410,16 +419,18 @@ where
                 .window_id_maybe(self.core().main_window_id())
                 .on_surface_action(|action| crate::Action::Surface(action.flatten()))
         }
-        let mut nav = nav
-            .into_container()
-            .width(iced::Length::Shrink)
-            .height(iced::Length::Fill);
 
-        if !self.core().is_condensed() {
-            nav = nav.max_width(280);
-        }
+        nav.into()
+    }
 
-        Some(Element::from(nav))
+    /// Controls the visibility of the nav bar.
+    ///
+    /// By default, this is enabled when [`Application::nav_model`] is defined.
+    ///
+    /// When implementing a custom [`Application::nav_bar`], define this method
+    /// to return `true` to enable the nav bar.
+    fn nav_bar_enabled(&self) -> bool {
+        self.nav_model().is_some()
     }
 
     /// Shows a context menu for the active nav bar item.
@@ -435,6 +446,12 @@ where
     /// Called before closing the application. Returning a message will override closing windows.
     fn on_app_exit(&mut self) -> Option<Self::Message> {
         None
+    }
+
+    /// The settings of the panel this applet is embedded in changed.
+    #[cfg(all(feature = "applet", wayland_platform))]
+    fn on_applet_settings(&mut self) -> Task<Self::Message> {
+        Task::none()
     }
 
     /// Called when a window requests to be closed.
@@ -550,6 +567,11 @@ pub trait ApplicationExt: Application {
         self.core_mut().set_show_context(show);
     }
 
+    /// Toggle the visibility of the context drawer
+    fn toggle_show_context(&mut self) {
+        self.core_mut().toggle_show_context();
+    }
+
     /// Set the header bar title.
     fn set_header_title(&mut self, title: String) {
         self.core_mut().set_header_title(title);
@@ -633,8 +655,17 @@ impl<App: Application> ApplicationExt for App {
         // No outline of our own inside a frame the system draws.
         let outlined = !maximized && !core.window.system_decorations;
         let content_container = core.window.content_container;
-        let show_context = core.window.show_context;
-        let nav_bar_active = core.nav_bar_active();
+        let show_headerbar = core.window.show_headerbar;
+        let context_is_overlay = core.window.context_is_overlay;
+        let (nav_progress, raw_context_progress) = core.panel_progress(Instant::now());
+        let nav_bar_enabled = self.nav_bar_enabled();
+        let context = (raw_context_progress > 0.0 || core.show_context())
+            .then(|| self.context_drawer().map(crate::Action::App));
+        let context_progress = if context.is_some() {
+            raw_context_progress
+        } else {
+            0.0
+        };
         let focused = core
             .focus_chain()
             .iter()
@@ -643,135 +674,85 @@ impl<App: Application> ApplicationExt for App {
         let border_padding = core
             .window
             .border_padding
-            .unwrap_or(if maximized { 8 } else { 7 });
+            .unwrap_or(if maximized { 8 } else { 7 }) as f32;
 
-        let main_content_padding = if content_container {
-            let right_padding = if show_context { 0 } else { border_padding };
-            let left_padding = if nav_bar_active { 0 } else { border_padding };
-
-            [0, right_padding, 0, left_padding]
-        } else {
-            [0, 0, 0, 0]
-        };
-
-        let content_row = crate::widget::row::with_children({
-            let mut widgets = Vec::with_capacity(3);
-
-            // Insert nav bar onto the left side of the window.
-            let has_nav = if let Some(nav) = self.nav_bar() {
-                let nav = id_container(nav, iced_core::id::Id::new("COSMIC_nav_bar"));
-                widgets.push(
-                    container(nav)
-                        .padding([
-                            0,
-                            if is_condensed { border_padding } else { 8 },
-                            border_padding,
-                            border_padding,
-                        ])
-                        .into(),
-                );
-                true
+        let if_container = |padding: Padding| {
+            if content_container {
+                padding
             } else {
-                widgets.push(space::horizontal().width(Length::Shrink).into());
-                false
-            };
-
-            if self.nav_model().is_none() || core.show_content() {
-                let main_content = self.view();
-
-                //TODO: reduce duplication
-                let context_width = core.context_width(has_nav);
-                if core.window.context_is_overlay && show_context {
-                    if let Some(context) = self.context_drawer() {
-                        widgets.push(
-                            crate::widget::context_drawer(
-                                context.title,
-                                context.actions,
-                                context.header,
-                                context.footer,
-                                context.on_close,
-                                main_content,
-                                context.content,
-                                context_width,
-                            )
-                            .apply(|drawer| {
-                                Element::from(id_container(
-                                    drawer,
-                                    iced_core::id::Id::new("COSMIC_context_drawer"),
-                                ))
-                            })
-                            .apply(container)
-                            .padding([0, if content_container { border_padding } else { 0 }, 0, 0])
-                            .apply(Element::from)
-                            .map(crate::Action::App),
-                        );
-                    } else {
-                        widgets.push(
-                            container(main_content.map(crate::Action::App))
-                                .padding(main_content_padding)
-                                .into(),
-                        );
-                    }
+                Padding::ZERO
+            }
+        };
+        let main_content_padding = if_container(
+            Padding::ZERO
+                .right(if context_is_overlay {
+                    border_padding
                 } else {
-                    //TODO: hide content when out of space
-                    widgets.push(
-                        container(main_content.map(crate::Action::App))
-                            .padding(main_content_padding)
-                            .into(),
-                    );
-                    if let Some(context) = self.context_drawer() {
-                        widgets.push(
-                            crate::widget::ContextDrawer::new_inner(
-                                context.title,
-                                context.actions,
-                                context.header,
-                                context.footer,
-                                context.content,
-                                context.on_close,
-                                context_width,
-                            )
-                            .apply(Element::from)
-                            .map(crate::Action::App)
-                            .apply(container)
-                            .width(context_width)
-                            .apply(|drawer| {
-                                Element::from(id_container(
-                                    drawer,
-                                    iced_core::id::Id::new("COSMIC_context_drawer"),
-                                ))
-                            })
-                            .apply(container)
-                            .padding(if content_container {
-                                [0, border_padding, border_padding, border_padding]
-                            } else {
-                                [0, 0, 0, 0]
-                            })
-                            .into(),
-                        );
-                    } else {
-                        //TODO: this element is added to workaround state issues
-                        widgets.push(space::horizontal().width(Length::Shrink).into());
-                    }
+                    border_padding * (1.0 - context_progress)
+                })
+                .left(border_padding * (1.0 - nav_progress)),
+        );
+        let inset =
+            Padding::new(border_padding).top(if show_headerbar { 0.0 } else { border_padding });
+        let nav_padding =
+            if_container(inset.right(if is_condensed { border_padding } else { 8.0 }));
+        let pane_padding = if_container(inset);
+        let footer_padding = if_container(inset.top(0));
+
+        let mut content_row = row::with_capacity(3);
+        // Insert nav bar onto the left side of the window.
+        if nav_progress > 0.0 {
+            let nav = self.nav_bar();
+            let nav = id_container(nav, iced_core::id::Id::new("COSMIC_nav_bar"))
+                .apply(container)
+                .width(Length::Shrink)
+                .max_width(core.nav_bar_max_width())
+                .apply(container)
+                .padding(nav_padding);
+            content_row = content_row.push(crate::widget::Slide::from_left(nav, nav_progress));
+        } else {
+            content_row = content_row.push(space());
+        }
+
+        if !nav_bar_enabled || core.show_content() {
+            let main_content = container(self.view().map(crate::Action::App))
+                .padding(main_content_padding)
+                .width(Length::Fill)
+                .height(Length::Fill);
+
+            let context_width = core.context_width(nav_progress);
+            if context_is_overlay {
+                if let Some(context) = context {
+                    content_row = content_row.push(id_container(
+                        context.overlay(main_content, context_width, inset, context_progress),
+                        iced_core::id::Id::new("COSMIC_context_drawer"),
+                    ));
+                } else {
+                    content_row = content_row.push(main_content);
+                }
+            } else {
+                //TODO: hide content when out of space
+                content_row = content_row.push(main_content);
+                if let Some(context) = context {
+                    content_row = content_row.push(id_container(
+                        context.pane(context_width, pane_padding, context_progress),
+                        iced_core::id::Id::new("COSMIC_context_drawer"),
+                    ));
+                } else {
+                    //TODO: this element is added to workaround state issues
+                    content_row = content_row.push(space());
                 }
             }
+        }
 
-            widgets
-        });
-
-        let content_col = crate::widget::column::with_capacity(2)
-            .push(content_row)
-            .push_maybe(self.footer().map(|footer| {
-                container(footer.map(crate::Action::App)).padding([
-                    0,
-                    border_padding,
-                    border_padding,
-                    border_padding,
-                ])
-            }));
+        let content_col = column::with_capacity(2).push(content_row).push_maybe(
+            self.footer()
+                .map(|footer| container(footer.map(crate::Action::App)).padding(footer_padding)),
+        );
         let content: Element<_> = if content_container {
             content_col
-                .width(iced::Length::Fill)
-                .height(iced::Length::Fill)
+                .width(Length::Fill)
+                .height(Length::Fill)
                 .apply(|w| id_container(w, iced_core::id::Id::new("COSMIC_content_container")))
                 .into()
         } else {
@@ -788,87 +769,80 @@ impl<App: Application> ApplicationExt for App {
                 .map(|x| if x < 4.0 { x } else { x + 4.0 })
         };
 
-        let view_column = crate::widget::column::with_capacity(2)
-            .push_maybe(if core.window.show_headerbar {
-                Some({
-                    let mut header = crate::widget::header_bar()
-                        .focused(focused)
-                        .maximized(maximized)
-                        .sharp_corners(sharp_corners)
-                        .title(&core.window.header_title)
-                        .on_drag(crate::Action::Cosmic(Action::Drag))
-                        .on_right_click(crate::Action::Cosmic(Action::ShowWindowMenu))
-                        .on_double_click(crate::Action::Cosmic(Action::Maximize));
+        let headerbar = show_headerbar.then(|| {
+            let mut header = crate::widget::header_bar()
+                .focused(focused)
+                .maximized(maximized)
+                .sharp_corners(sharp_corners)
+                .title(&core.window.header_title)
+                .on_drag(crate::Action::Cosmic(Action::Drag))
+                .on_right_click(crate::Action::Cosmic(Action::ShowWindowMenu))
+                .on_double_click(crate::Action::Cosmic(Action::Maximize));
 
-                    if self.nav_model().is_some() {
-                        let toggle = crate::widget::nav_bar_toggle()
-                            .active(core.nav_bar_active())
-                            .selected(focused)
-                            .on_toggle(if is_condensed {
-                                crate::Action::Cosmic(Action::ToggleNavBarCondensed)
-                            } else {
-                                crate::Action::Cosmic(Action::ToggleNavBar)
-                            });
+            if nav_bar_enabled {
+                let toggle = crate::widget::nav_bar_toggle()
+                    .active(core.nav_bar_active())
+                    .selected(focused)
+                    .on_toggle(crate::Action::Cosmic(Action::ToggleNavBar));
 
-                        header = header.start(toggle);
-                    }
+                header = header.start(toggle);
+            }
 
-                    if core.window.show_close {
-                        header = header.on_close(crate::Action::Cosmic(Action::Close));
-                    }
+            if core.window.show_close {
+                header = header.on_close(crate::Action::Cosmic(Action::Close));
+            }
 
-                    if core.window.show_maximize && crate::config::show_maximize() {
-                        header = header.on_maximize(crate::Action::Cosmic(Action::Maximize));
-                    }
+            if core.window.show_maximize && crate::config::show_maximize() {
+                header = header.on_maximize(crate::Action::Cosmic(Action::Maximize));
+            }
 
-                    if core.window.show_minimize && crate::config::show_minimize() {
-                        header = header.on_minimize(crate::Action::Cosmic(Action::Minimize));
-                    }
+            if core.window.show_minimize && crate::config::show_minimize() {
+                header = header.on_minimize(crate::Action::Cosmic(Action::Minimize));
+            }
 
-                    for element in self.header_start() {
-                        header = header.start(element.map(crate::Action::App));
-                    }
+            for element in self.header_start() {
+                header = header.start(element.map(crate::Action::App));
+            }
 
-                    for element in self.header_center() {
-                        header = header.center(element.map(crate::Action::App));
-                    }
+            for element in self.header_center() {
+                header = header.center(element.map(crate::Action::App));
+            }
 
-                    for element in self.header_end() {
-                        header = header.end(element.map(crate::Action::App));
-                    }
+            for element in self.header_end() {
+                header = header.end(element.map(crate::Action::App));
+            }
 
-                    if content_container {
-                        header.apply(|w| id_container(w, iced_core::id::Id::new("COSMIC_header")))
-                    } else {
-                        // Needed to avoid header bar corner gaps for apps without a content container
-                        header
-                            .apply(container)
-                            .class(crate::theme::Container::custom(move |theme| {
-                                let cosmic = theme.cosmic();
-                                container::Style {
-                                    background: Some(iced::Background::Color(
-                                        cosmic.background(theme.transparent).base.into(),
-                                    )),
-                                    border: iced::Border {
-                                        radius: [
-                                            (window_corner_radius[0] - 1.0).max(0.0),
-                                            (window_corner_radius[1] - 1.0).max(0.0),
-                                            cosmic.radius_0()[2],
-                                            cosmic.radius_0()[3],
-                                        ]
-                                        .into(),
-                                        ..Default::default()
-                                    },
-                                    ..Default::default()
-                                }
-                            }))
-                            .apply(|w| id_container(w, iced_core::id::Id::new("COSMIC_header")))
-                    }
-                })
+            if content_container {
+                header.apply(|w| id_container(w, iced_core::id::Id::new("COSMIC_header")))
             } else {
-                None
-            })
-            // The content element contains every element beneath the header.
+                // Needed to avoid header bar corner gaps for apps without a content container
+                header
+                    .apply(container)
+                    .class(crate::theme::Container::custom(move |theme| {
+                        let cosmic = theme.cosmic();
+                        container::Style {
+                            background: Some(iced::Background::Color(
+                                cosmic.background(theme.transparent).base.into(),
+                            )),
+                            border: iced::Border {
+                                radius: [
+                                    (window_corner_radius[0] - 1.0).max(0.0),
+                                    (window_corner_radius[1] - 1.0).max(0.0),
+                                    cosmic.radius_0()[2],
+                                    cosmic.radius_0()[3],
+                                ]
+                                .into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    }))
+                    .apply(|w| id_container(w, iced_core::id::Id::new("COSMIC_header")))
+            }
+        });
+
+        let view_column = column::with_capacity(2)
+            .push_maybe(headerbar)
             .push(content)
             .apply(container)
             .padding(if outlined { 1 } else { 0 })
